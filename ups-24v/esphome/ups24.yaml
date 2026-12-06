@@ -1,0 +1,198 @@
+# ИБП 24 В / Li-ion 7S / Modbus RTU — стартовый конфиг ESPHome
+# Требуется ESPHome 2026.5+ (modbus_server вынесен в отдельный компонент).
+# Распиновка и карта регистров — в ../README.md.
+# При наладке проверить знак тока INA226 №2: заряд должен быть плюсом.
+
+esphome:
+  name: ups24
+  friendly_name: ИБП 24 В
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  baud_rate: 0          # логи только по сети
+api:
+ota:
+  - platform: esphome
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  frequency: 400kHz
+
+one_wire:
+  - platform: gpio
+    pin: GPIO27
+
+uart:
+  id: uart_mb
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+  parity: NONE
+  stop_bits: 1
+
+modbus:
+  id: mb
+  uart_id: uart_mb
+  flow_control_pin: GPIO4
+  role: server
+
+globals:
+  - {id: ah_used, type: float, restore_value: true, initial_value: '0'}   # израсходовано, А·ч
+  - {id: cap_ah, type: float, restore_value: true, initial_value: '9.6'}  # ёмкость 7S2P
+  - {id: outages, type: int, restore_value: true, initial_value: '0'}
+  - {id: last_outage_min, type: int, restore_value: true, initial_value: '0'}
+  - {id: on_batt_s, type: int, initial_value: '0'}
+  - {id: status_w, type: int, initial_value: '0'}
+  - {id: alarm_w, type: int, initial_value: '0'}
+
+sensor:
+  - platform: ina226
+    address: 0x40
+    shunt_resistance: 0.01 ohm
+    max_current: 8A
+    update_interval: 1s
+    bus_voltage: {id: v_in, name: "Vin вход после БП"}
+    current: {id: i_in, name: "Iin ток от БП"}
+  - platform: ina226
+    address: 0x41
+    shunt_resistance: 0.01 ohm
+    max_current: 8A
+    update_interval: 1s
+    bus_voltage: {id: v_bat, name: "Vbat батарея"}
+    current: {id: i_bat, name: "Ibat ток батареи"}
+  - platform: ina226
+    address: 0x44
+    shunt_resistance: 0.01 ohm
+    max_current: 8A
+    update_interval: 1s
+    bus_voltage: {id: v_out, name: "Vout выход"}
+    current: {id: i_out, name: "Iout ток выхода"}
+    power: {id: p_out, name: "Pout мощность выхода"}
+  - platform: dallas_temp
+    id: t_bat
+    name: "Tbat температура АКБ"
+    update_interval: 10s
+  - platform: template
+    id: soc
+    name: "SOC заряд АКБ"
+    unit_of_measurement: "%"
+    update_interval: 5s
+    lambda: return clamp(100.0f * (1.0f - id(ah_used) / id(cap_ah)), 0.0f, 100.0f);
+
+# RGB-светодиод (общий анод на +5 В, катоды R и G через NPN-ключи, синий не подключён)
+output:
+  - {platform: ledc, id: led_r, pin: GPIO25, frequency: 1000Hz}
+  - {platform: ledc, id: led_g, pin: GPIO33, frequency: 1000Hz}
+
+switch:
+  - platform: gpio
+    id: chg_en
+    pin: GPIO26
+    name: "CHG разрешение заряда"
+    restore_mode: ALWAYS_ON
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static int t_low_in = 0, t_ok_in = 0, t_lowin = 0, t_lowout = 0, t_ovl = 0, t_recov = 0, nan_cnt = 0;
+          static bool mains_lost = false, warn = false, crit = false, hot = false;
+          float vin = id(v_in).state, vb = id(v_bat).state, ib = id(i_bat).state;
+          float vo = id(v_out).state, io = id(i_out).state, t = id(t_bat).state;
+          int a = 0, s = 0;
+
+          // кулон-счётчик
+          if (!isnan(ib)) id(ah_used) = std::max(0.0f, id(ah_used) - ib / 3600.0f);
+          bool full = vb > 28.6f && ib >= 0 && ib < 0.1f;
+          if (full) id(ah_used) = 0;
+
+          // сеть: пропадание < 20 В дольше 1 с, возврат > 23 В дольше 5 с
+          if (vin < 20.0f) { t_ok_in = 0; if (++t_low_in > 1 && !mains_lost) { mains_lost = true; id(outages)++; id(on_batt_s) = 0; } }
+          else if (vin > 23.0f) { t_low_in = 0; if (++t_ok_in >= 5 && mains_lost) { mains_lost = false; id(last_outage_min) = id(on_batt_s) / 60; t_recov = 60; } }
+          if (mains_lost) { a |= 1 << 0; id(on_batt_s)++; }
+          if (t_recov > 0) { a |= 1 << 1; t_recov--; }
+          t_lowin = (vin >= 20.0f && vin < 22.8f) ? t_lowin + 1 : 0;
+          if (t_lowin > 10) a |= 1 << 2;
+
+          // батарея
+          if (vb < 23.1f || id(soc).state < 20) warn = true; else if (vb > 25.2f) warn = false;
+          if (vb < 21.7f) crit = true; else if (vb > 25.2f) crit = false;
+          if (warn) a |= 1 << 3;
+          if (crit) a |= 1 << 4;
+
+          // выход
+          t_lowout = vo < 22.5f ? t_lowout + 1 : 0;
+          if (t_lowout > 2) a |= 1 << 5;
+          t_ovl = io > 2.0f ? t_ovl + 1 : (io < 1.8f ? 0 : t_ovl);
+          if (t_ovl > 5) a |= 1 << 6;
+
+          // перегрев: > 45 °C — заряд запрещён, < 40 °C — разрешён
+          if (t > 45.0f) hot = true; else if (t < 40.0f) hot = false;
+          if (hot) { a |= 1 << 7; if (id(chg_en).state) id(chg_en).turn_off(); }
+          else if (!id(chg_en).state) id(chg_en).turn_on();
+
+          // датчики
+          nan_cnt = (isnan(vin) || isnan(vb) || isnan(vo) || isnan(t)) ? nan_cnt + 1 : 0;
+          if (nan_cnt >= 3) a |= 1 << 8;
+
+          if (!mains_lost) s |= 1 << 0;
+          if (mains_lost) s |= 1 << 1;
+          if (ib > 0.05f) s |= 1 << 2;
+          if (full) s |= 1 << 3;
+          if (vo > 23.0f) s |= 1 << 4;
+          if (!id(chg_en).state) s |= 1 << 5;
+          id(alarm_w) = a;
+          id(status_w) = s;
+
+  # Индикация, по приоритету:
+  #   красный постоянно — батарея разряжена, критично (бит аварии 4)
+  #   красный мигает    — заряд < 20 % / предупреждение (бит аварии 3)
+  #   жёлтый            — работа от батареи
+  #   зелёный           — сеть есть, всё в норме
+  - interval: 500ms
+    then:
+      - lambda: |-
+          static bool ph = false;
+          ph = !ph;
+          int a = id(alarm_w), s = id(status_w);
+          float r = 0, g = 0;
+          if (a & (1 << 4))      { r = 1.0f; }
+          else if (a & (1 << 3)) { r = ph ? 1.0f : 0.0f; }
+          else if (s & (1 << 1)) { r = 1.0f; g = 0.45f; }   // жёлтый: подобрать g по цвету
+          else if (s & (1 << 0)) { g = 1.0f; }
+          id(led_r).set_level(r);
+          id(led_g).set_level(g);
+
+modbus_server:
+  - modbus_id: mb
+    address: 1
+    registers:
+      - {address: 0x0000, value_type: U_WORD, read_lambda: 'return id(status_w);'}
+      - {address: 0x0001, value_type: U_WORD, read_lambda: 'return id(alarm_w);'}
+      - {address: 0x0002, value_type: U_WORD, read_lambda: 'return isnan(id(v_in).state) ? 0 : lroundf(id(v_in).state * 100);'}
+      - {address: 0x0003, value_type: U_WORD, read_lambda: 'return isnan(id(i_in).state) ? 0 : lroundf(fabsf(id(i_in).state) * 1000);'}
+      - {address: 0x0004, value_type: U_WORD, read_lambda: 'return isnan(id(v_bat).state) ? 0 : lroundf(id(v_bat).state * 100);'}
+      - {address: 0x0005, value_type: S_WORD, read_lambda: 'return isnan(id(i_bat).state) ? 0 : (int16_t) lroundf(id(i_bat).state * 1000);'}
+      - {address: 0x0006, value_type: U_WORD, read_lambda: 'return isnan(id(v_out).state) ? 0 : lroundf(id(v_out).state * 100);'}
+      - {address: 0x0007, value_type: U_WORD, read_lambda: 'return isnan(id(i_out).state) ? 0 : lroundf(fabsf(id(i_out).state) * 1000);'}
+      - {address: 0x0008, value_type: U_WORD, read_lambda: 'return isnan(id(p_out).state) ? 0 : lroundf(id(p_out).state * 10);'}
+      - {address: 0x0009, value_type: U_WORD, read_lambda: 'return lroundf(id(soc).state);'}
+      - {address: 0x000A, value_type: S_WORD, read_lambda: 'return isnan(id(t_bat).state) ? -1000 : (int16_t) lroundf(id(t_bat).state * 10);'}
+      - address: 0x000B
+        value_type: U_WORD
+        read_lambda: |-
+          float ib = id(i_bat).state;
+          if (isnan(ib) || ib > -0.05f) return 0;
+          return lroundf((id(cap_ah) - id(ah_used)) / -ib * 60);
+      - {address: 0x000C, value_type: U_WORD, read_lambda: 'return id(outages);'}
+      - {address: 0x000D, value_type: U_WORD, read_lambda: 'return id(last_outage_min);'}
+      - {address: 0x000E, value_type: U_WORD, read_lambda: 'return id(on_batt_s) / 60;'}
+      - {address: 0x000F, value_type: U_WORD, read_lambda: 'return 100;'}   # v1.00
